@@ -10,6 +10,15 @@ export class OrcaError extends Error {
 
 const DIALOG_CODES = new Set(['browser_dialog_opened', 'browser_dialog_open']);
 
+/** 이동 명령의 load 대기 시간 초과. 문서는 열렸을 수 있습니다. */
+const slowLoad = error => error?.code === 'browser_navigation_failed'
+  || (error?.code === 'browser_error' && /navigation timed out/i.test(error.message ?? ''));
+const SLOW_LOAD_WAIT_MS = 120000;
+const samePage = (href, url) => {
+  try { const a = new URL(href), b = new URL(url); return a.origin === b.origin && a.pathname === b.pathname; }
+  catch { return false; }
+};
+
 export function runOrca(args, { signal, timeoutMs = 60000 } = {}) {
   return new Promise((resolve, reject) => {
     execFile(process.env.ORCA_BIN || 'orca', [...args, '--json'], { maxBuffer: 64 * 1024 * 1024, timeout: timeoutMs, signal }, (error, stdout, stderr) => {
@@ -28,8 +37,8 @@ export function runOrca(args, { signal, timeoutMs = 60000 } = {}) {
 
 /** browserPageId 하나에 고정한 Orca 탭. 페이지 안에서 도는 함수는 바깥 변수를 참조하면 안 됩니다. */
 export class OrcaTab {
-  constructor(pageId, { run = runOrca, signal, pollMs = 250 } = {}) {
-    this.pageId = pageId; this.run = run; this.signal = signal; this.pollMs = pollMs;
+  constructor(pageId, { run = runOrca, signal, pollMs = 250, slowPollMs = 2000 } = {}) {
+    this.pageId = pageId; this.run = run; this.signal = signal; this.pollMs = pollMs; this.slowPollMs = slowPollMs;
   }
   async call(command, args = []) {
     try { return await this.run([...command, '--page', this.pageId, ...args], { signal: this.signal }); }
@@ -41,8 +50,19 @@ export class OrcaTab {
     }
   }
   /** 이동 후 문서가 열릴 때까지 기다리고 HTTP 상태(알 수 없으면 0)를 돌려줍니다. */
-  async goto(url, { timeoutMs = 15000 } = {}) {
-    await this.call(['goto'], ['--url', url]);
+  async goto(url, { timeoutMs = 15000, slowLoadMs = SLOW_LOAD_WAIT_MS } = {}) {
+    try { await this.call(['goto'], ['--url', url]); }
+    catch (error) {
+      if (!slowLoad(error)) throw error;
+      // 상품 설명 속 외부 이미지가 응답하지 않으면 문서는 열렸어도 load 이벤트가 늦어 Orca가 30초 뒤 실패로 돌려줍니다.
+      // 로딩 중에는 eval도 거절하므로 로딩이 끝날 때까지 다시 확인합니다.
+      const href = await this.waitFor(() => document.readyState === 'complete' && location.href, null,
+        { timeoutMs: slowLoadMs, pollMs: this.slowPollMs, message: '페이지 로딩이 끝나지 않았습니다.' }).catch(waitError => {
+        if (waitError.code !== 'timeout') throw waitError;
+        throw new OrcaError('page-load-timeout', `페이지가 ${Math.round(slowLoadMs / 1000)}초 안에 열리지 않았습니다 (${new URL(url).pathname}).`);
+      });
+      if (!samePage(href, url)) throw error;
+    }
     // `orca wait --load`는 이미 지난 이벤트를 기다리다 시간 초과될 때가 있어 문서 상태를 직접 확인합니다.
     await this.waitFor(() => document.readyState !== 'loading', null, { timeoutMs }).catch(error => {
       if (error.code === 'dialog' || error.name === 'AbortError') throw error;
@@ -56,7 +76,7 @@ export class OrcaTab {
     return JSON.parse(result);
   }
   /** fn(arg)가 참이 될 때까지 반복 확인합니다. 페이지 이동 중의 일시적인 실패는 다시 시도합니다. */
-  async waitFor(fn, arg = null, { timeoutMs = 15000, message = '페이지 상태를 기다리다 시간 초과되었습니다.' } = {}) {
+  async waitFor(fn, arg = null, { timeoutMs = 15000, pollMs = this.pollMs, message = '페이지 상태를 기다리다 시간 초과되었습니다.' } = {}) {
     const deadline = Date.now() + timeoutMs;
     for (;;) {
       this.signal?.throwIfAborted();
@@ -65,7 +85,7 @@ export class OrcaTab {
       catch (error) { if (error.code === 'dialog' || error.name === 'AbortError') throw error; }
       if (value) return value;
       if (Date.now() >= deadline) throw new OrcaError('timeout', message);
-      await delay(this.pollMs, undefined, { signal: this.signal });
+      await delay(pollMs, undefined, { signal: this.signal });
     }
   }
   /**
@@ -91,12 +111,19 @@ export class OrcaTab {
  * 봇 전용 탭을 찾고 없으면 새로 엽니다. 로그인은 Orca 브라우저 프로필에 남아
  * 같은 프로필의 다른 탭과 공유됩니다. 사용자가 보고 있는 다른 탭은 움직이지 않습니다.
  */
-export async function openBotTab(directory, startUrl, { run = runOrca, signal } = {}) {
+export async function openBotTab(directory, startUrl, { run = runOrca, signal, replace = false } = {}) {
   const file = join(directory, 'orca-tab.json');
   const saved = await readFile(file, 'utf8').then(JSON.parse).catch(() => null);
-  const { tabs } = await run(['tab', 'list'], { signal });
-  if (saved?.browserPageId && tabs.some(t => t.browserPageId === saved.browserPageId)) {
-    return new OrcaTab(saved.browserPageId, { run, signal });
+  if (replace) {
+    // 탭 목록에 남아 있어도 페이지 작업이 browser_tab_not_found로 실패한 탭은 다시 쓰지 않고 닫습니다.
+    if (saved?.browserPageId) {
+      try { await run(['tab', 'close', '--page', saved.browserPageId], { signal }); } catch {}
+    }
+  } else {
+    const { tabs } = await run(['tab', 'list'], { signal });
+    if (saved?.browserPageId && tabs.some(t => t.browserPageId === saved.browserPageId)) {
+      return new OrcaTab(saved.browserPageId, { run, signal });
+    }
   }
   const created = await run(['tab', 'create', '--url', startUrl], { signal });
   if (!created?.browserPageId) throw new OrcaError('orca-failed', 'Orca 탭을 열지 못했습니다.');

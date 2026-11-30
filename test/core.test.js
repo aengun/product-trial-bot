@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { readFile } from 'node:fs/promises';
@@ -209,6 +211,23 @@ test('저장 기록·중복 실행 방지 잠금은 재시작 후에도 유지�
   const again = await acquireLock(dir); await again();
   await writeFile(join(dir, 'state.json'), '{broken');
   await assert.rejects(new StateStore(dir).load(), /신청 기록을 읽을 수 없어/);
+});
+
+test('비정상 종료로 남은 잠금은 적힌 프로세스가 없을 때만 지우고, 실행 중 잠금이 사라져도 정상 종료한다', async t => {
+  const dir = await temporary(t);
+  const lock = join(dir, 'run.lock');
+  const child = spawn(process.execPath, ['-e', '']);
+  await once(child, 'exit');
+  await writeFile(lock, JSON.stringify({ pid: child.pid, startedAt: '2026-11-18T08:48:58.000Z' }));
+  const release = await acquireLock(dir);
+  assert.equal(JSON.parse(await readFile(lock, 'utf8')).pid, process.pid);
+  await rm(lock); // 실행 중에 프로젝트 폴더 이름이 바뀐 경우
+  await release();
+  await writeFile(lock, JSON.stringify({ pid: process.pid }));
+  await assert.rejects(acquireLock(dir), /다른 봇이 실행 중/);
+  await writeFile(lock, '');
+  await assert.rejects(acquireLock(dir), /다른 봇이 실행 중/);
+  assert.equal(await readFile(lock, 'utf8'), '', '내용을 읽지 못한 잠금은 지우지 않는다');
 });
 
 function fakeClient() {

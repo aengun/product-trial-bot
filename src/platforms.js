@@ -27,6 +27,12 @@ export const PLATFORMS = Object.freeze({
     link: value => safeUrl(value, url => url.hostname === 'www.29cm.co.kr' && !url.search
       && /^\/preuser(\/event\/PE_[A-Za-z0-9]{8,64})?$/.test(url.pathname), 'https://www.29cm.co.kr/preuser'),
   }),
+  kakao: Object.freeze({
+    id: 'kakao', name: '카카오 선물하기', dataDir: '.bot/kakao', envFile: '.env.kakao',
+    startUrl: 'https://gift.kakao.com/page/33325', idPattern: /^[0-9a-f]{24}$/,
+    link: value => safeUrl(value, url => url.hostname === 'gift.kakao.com' && !url.search
+      && (/^\/giftbox\/trial-campaign(\/[0-9a-f]{24})?$/.test(url.pathname) || /^\/product\/\d+$/.test(url.pathname)), 'https://gift.kakao.com/giftbox/trial-campaign'),
+  }),
   '4910': Object.freeze({
     id: '4910', name: '4910', dataDir: '.bot/4910', envFile: '.env.4910',
     startUrl: 'https://4910.kr/preuser', idPattern: /^\d+$/,
@@ -38,7 +44,7 @@ export const PLATFORMS = Object.freeze({
 
 export function platformFor(id = 'musinsa') {
   const platform = PLATFORMS[String(id).toLowerCase()];
-  if (!platform) throw new Error(`알 수 없는 플랫폼입니다: ${id}. musinsa, 29cm, 4910 중 하나를 쓰세요.`);
+  if (!platform) throw new Error(`알 수 없는 플랫폼입니다: ${id}. musinsa, 29cm, 4910, kakao 중 하나를 쓰세요.`);
   return platform;
 }
 

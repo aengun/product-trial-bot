@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, readFile, readdir } from 'node:fs/promises';
+import { mkdtemp, rm, readFile, readdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { OrcaTab, OrcaError, openBotTab } from '../src/orca.js';
@@ -72,6 +72,36 @@ test('waitFor는 일시적인 실패를 다시 시도하고 기한이 지나면 
   await assert.rejects(never.waitFor(() => false, null, { timeoutMs: 20 }), error => error.code === 'timeout');
 });
 
+test('외부 이미지로 로딩이 늦어 이동이 시간 초과되면 로딩이 끝날 때까지 기다리고, 끝내 안 열리면 page-load-timeout으로 알린다', async () => {
+  const url = 'https://www.musinsa.com/preuser/events/50145';
+  let loading = 2;
+  const { run } = fakeOrca({
+    goto: () => { throw new OrcaError('browser_error', 'Failed to navigate browser page P1: Browser navigation timed out after 30000ms'); },
+    eval: args => {
+      const expression = args[args.indexOf('--expression') + 1];
+      if (loading-- > 0) throw new OrcaError('browser_navigation_failed', 'The browser page did not finish loading. Try reloading it.');
+      if (expression.includes('responseStatus')) return { result: '200' };
+      if (expression.includes('location.href')) return { result: JSON.stringify(`${url}?gf=M`) };
+      return { result: 'true' };
+    },
+  });
+  const tab = new OrcaTab('P1', { run, pollMs: 1, slowPollMs: 1 });
+  assert.equal(await tab.goto(url), 200);
+
+  loading = Infinity;
+  await assert.rejects(tab.goto(url, { slowLoadMs: 20 }), error => error.code === 'page-load-timeout' && /50145/.test(error.message));
+
+  const other = fakeOrca({ goto: () => { throw new OrcaError('browser_error', 'net::ERR_NAME_NOT_RESOLVED'); } });
+  await assert.rejects(new OrcaTab('P1', { run: other.run, pollMs: 1, slowPollMs: 1 }).goto(url), /ERR_NAME_NOT_RESOLVED/, '다른 이동 실패는 그대로 알린다');
+
+  loading = 0;
+  const elsewhere = fakeOrca({
+    goto: () => { throw new OrcaError('browser_navigation_failed', 'The browser page did not finish loading. Try reloading it.'); },
+    eval: () => ({ result: JSON.stringify('https://www.musinsa.com/auth/login') }),
+  });
+  await assert.rejects(new OrcaTab('P1', { run: elsewhere.run, pollMs: 1, slowPollMs: 1 }).goto(url), error => error.code === 'browser_navigation_failed', '다른 페이지에 머물면 실패로 둔다');
+});
+
 test('봇 전용 탭은 저장한 탭이 남아 있으면 다시 쓰고, 없으면 새로 열어 기억한다', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'musinsa-orca-test-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -90,6 +120,22 @@ test('봇 전용 탭은 저장한 탭이 남아 있으면 다시 쓰고, 없으�
   tabs = [{ browserPageId: 'OTHER', url: 'https://www.musinsa.com/' }];
   await openBotTab(dir, 'https://www.musinsa.com/preuser/main', { run });
   assert.equal(calls.filter(c => c[1] === 'create').length, 2, '사용자의 다른 무신사 탭은 가져다 쓰지 않는다');
+});
+
+test('탭을 찾지 못한 오류 뒤에는 목록에 남은 저장 탭을 다시 쓰지 않고 닫은 뒤 새 탭을 기억한다', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'musinsa-orca-test-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, 'orca-tab.json'), JSON.stringify({ browserPageId: 'OLD' }));
+  const { run, calls } = fakeOrca({
+    'tab list': () => ({ tabs: [{ browserPageId: 'OLD', url: 'https://www.musinsa.com/preuser/main' }] }),
+    'tab close': () => { throw new OrcaError('browser_tab_not_found', '탭 없음'); },
+    'tab create': () => ({ browserPageId: 'NEW2' }),
+  });
+  const tab = await openBotTab(dir, 'https://www.musinsa.com/preuser/main', { run, replace: true });
+  assert.equal(tab.pageId, 'NEW2');
+  assert.deepEqual(calls.find(c => c[1] === 'close'), ['tab', 'close', '--page', 'OLD'], '닫기에 실패해도 새 탭을 연다');
+  assert.ok(!calls.some(c => c[1] === 'list'));
+  assert.deepEqual(JSON.parse(await readFile(join(dir, 'orca-tab.json'), 'utf8')), { browserPageId: 'NEW2' });
 });
 
 test('봇은 Orca 내장 브라우저만 쓰고 Playwright·Chrome을 띄우지 않는다', async () => {

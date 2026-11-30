@@ -16,6 +16,7 @@ import { watchSchedule } from './schedule.js';
 import { platformFor, platformEnv, platformConfig } from './platforms.js';
 import { TwentyNineClient } from './sites/29cm.js';
 import { FourNineTenClient } from './sites/4910.js';
+import { KakaoGiftClient } from './sites/kakao.js';
 
 const help = `무신사 체험단 자동 신청 봇
 
@@ -39,16 +40,17 @@ const help = `무신사 체험단 자동 신청 봇
 특정 공고만: npm run slack:start -- --campaign-id 49540
 지금 바로 한 번 확인 후 정기 실행: npm run slack:start -- --now (29CM: npm run 29cm:start -- --now)
 
-29CM·4910 (전용 Slack 앱·채널, 상태 폴더 .bot/29cm·.bot/4910)
+29CM·4910·카카오 선물하기 (전용 Slack 앱·채널, 상태 폴더 .bot/29cm·.bot/4910·.bot/kakao)
   npm run 29cm:login / npm run 4910:login     Orca 탭에서 직접 로그인
   npm run 29cm:scan  / npm run 4910:scan      모집 공고 수집
   npm run 29cm:start / npm run 4910:start     슬랙 승인 후 신청 (반복 실행)
   node src/cli.js status --platform 29cm      신청 기록 확인 (approvals·resolve도 같은 방식)
-  설정: .env.29cm / .env.4910 에 SLACK_BOT_TOKEN, SLACK_APP_TOKEN, SLACK_CHANNEL_ID
+  npm run kakao:login / kakao:scan / kakao:start / kakao:status   카카오 선물하기 체험단
+  설정: .env.29cm / .env.4910 / .env.kakao 에 SLACK_BOT_TOKEN, SLACK_APP_TOKEN, SLACK_CHANNEL_ID
 `;
 
 const SITE_COMMANDS = ['help', 'login', 'scan', 'run', 'status', 'resolve', 'approvals'];
-const LOGIN_PATHS = { '29cm': '/preuser', '4910': '/mypage' };
+const LOGIN_PATHS = { '29cm': '/preuser', '4910': '/mypage', kakao: '/home' };
 
 function log(result) {
   console.log(`[${result.status}] ${result.id} ${result.title ?? ''}`);
@@ -159,14 +161,15 @@ async function main() {
     }
     const config = platformConfig(platform, await loadConfig(configPath));
     if (values['slack-approval']) {
-      approvalController = new SlackApprovalController(directory, { env: platformEnv(platform), platform });
+      approvalController = new SlackApprovalController(directory, { env: platformEnv(platform), platform, dailyHeader: true });
       await approvalController.start();
       console.log('슬랙 옵션 선택을 수신합니다. 조합 버튼을 누르거나 옵션 번호만 답장하면 신청합니다.');
     }
     // Orca 내장 브라우저의 봇 전용 탭을 사용합니다. 로그인은 Orca 브라우저에 남습니다.
     const tab = await openBotTab(directory, musinsa ? `${ORIGIN}/preuser/main` : platform.startUrl, { signal: abort.signal });
     const client = musinsa ? new MusinsaClient(tab, config)
-      : platform.id === '29cm' ? new TwentyNineClient(tab, config) : new FourNineTenClient(tab, config);
+      : platform.id === '29cm' ? new TwentyNineClient(tab, config)
+      : platform.id === 'kakao' ? new KakaoGiftClient(tab, config) : new FourNineTenClient(tab, config);
     await client.start();
     if (values['campaign-id']) {
       const targetId = values['campaign-id'];
@@ -181,7 +184,9 @@ async function main() {
       if (await client.isLoggedIn()) { console.log(`이미 ${platform.name}에 로그인되어 있습니다. Orca 브라우저의 로그인을 그대로 사용합니다.`); return; }
       await client.goto(LOGIN_PATHS[platform.id]);
       console.log(`Orca ${platform.name} 탭에서 '로그인/회원가입' 버튼을 눌러 직접 로그인하세요.`);
-      console.log(platform.id === '29cm' ? '29CM 기본 배송지와 체험단 필수 동의 설정(acceptedConsentIds)도 확인하세요.' : '4910은 한 모집에서 5개 이상 신청해야 당첨 대상입니다.');
+      console.log({ '29cm': '29CM 기본 배송지와 체험단 필수 동의 설정(acceptedConsentIds)도 확인하세요.',
+        kakao: 'PC 화면의 로그인 버튼으로 로그인하세요(폰 화면 로그인은 제한 모드라 체험단을 쓸 수 없습니다). 카카오 기본 배송지도 확인하세요.',
+        '4910': '4910은 한 모집에서 5개 이상 신청해야 당첨 대상입니다.' }[platform.id]);
       console.log('비밀번호는 코드·설정에 저장하지 않습니다. 로그인 세션은 Orca 브라우저에 보관합니다.');
       const rl = createInterface({ input: stdin, output: stdout });
       try { await rl.question('로그인을 마쳤으면 Enter: ', { signal: abort.signal }); }
@@ -220,6 +225,9 @@ async function main() {
         approvalGate: approvalController, approvedOnly });
       console.log(`확인 ${report.scanned}개 · 예정 ${report.results.filter(r => r.status === 'planned').length}개 · 신청 완료 ${report.results.filter(r => r.status === 'submitted').length}개`);
       if (!report.complete) console.log('maxPages 제한으로 일부 공고만 수집했습니다.');
+      // 정기 확인에서 보낼 새 공고가 없었으면 그 사실도 슬랙에 알립니다.
+      if (!approvedOnly) await approvalController?.finishCycle(report)
+        .catch(() => console.log('슬랙으로 "새 공고 없음" 알림을 보내지 못했습니다.'));
       await approvalController?.resolved().catch(() => {});
       return report;
     };
@@ -228,7 +236,7 @@ async function main() {
       let text = error instanceof BotError ? error.message : `작업 중 오류가 발생했습니다: ${error.message}`;
       if (error instanceof OrcaError && error.code === 'browser_tab_not_found') {
         try {
-          client.tab = await openBotTab(directory, musinsa ? `${ORIGIN}/preuser/main` : platform.startUrl, { signal: abort.signal });
+          client.tab = await openBotTab(directory, musinsa ? `${ORIGIN}/preuser/main` : platform.startUrl, { signal: abort.signal, replace: true });
           text = '봇이 쓰던 Orca 탭이 닫혀 새 탭을 열었습니다.';
         } catch { text = '봇이 쓰던 Orca 탭이 닫혔고 새 탭도 열지 못했습니다. Orca 앱을 확인하세요.'; }
       } else if (error instanceof OrcaError && error.code === 'browser_host_unavailable') {

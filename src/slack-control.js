@@ -1,5 +1,7 @@
 import bolt from '@slack/bolt';
 import { setTimeout as delay } from 'node:timers/promises';
+import { readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { ApprovalStore, planProof, validChoice, buttonValue, rejectValue, REJECT_ACTION, choiceLabel } from './approvals.js';
 import { CATEGORY_NAMES, normalize } from './filters.js';
 import { PLATFORMS } from './platforms.js';
@@ -40,7 +42,9 @@ export function approvalPayload(request, platform = PLATFORMS.musinsa) {
     { type: 'header', text: { type: 'plain_text', text: `━━ ${heading}${category} ━━`.slice(0, 150) } },
     { type: 'section', text: { type: 'plain_text', text: active
       ? `${title}\n${single ? `${withoutOption(single) ? '옵션 없음' : choiceLabel(single)} · 승인하면 신청` : `옵션 ${request.choices.length}개 · 누르면 신청`}${
-        starred ? ` · ★ 추천${recommendedSizes.length ? ` ${recommendedSizes.join(', ').slice(0, 60)}` : ''}` : ''}`
+        starred ? ` · ★ 추천${recommendedSizes.length ? ` ${recommendedSizes.join(', ').slice(0, 60)}` : ''}` : ''}${
+        // 카카오 선물하기는 친구 공개 위시가 신청 조건인 공고가 많아 미리 알려 둡니다.
+        platform.id === 'kakao' && /위시 친구 공개/.test(request.reason ?? '') ? '\n⚠️ 신청 전 카카오톡에서 위시 "친구 공개"로 담아 두세요' : ''}`
       : `${title}\n${statusText}${request.selectedChoice && request.status !== 'excluded' ? `: ${choiceLabel(request.selectedChoice)}` : ''}` } },
   ];
   const rejectButton = { type: 'button', action_id: REJECT_ACTION, style: 'danger',
@@ -74,7 +78,7 @@ export function approvalPayload(request, platform = PLATFORMS.musinsa) {
     }
   }
   if (active && !single) blocks.push({ type: 'actions', block_id: `${request.id}:${request.uiRevision}:reject`, elements: [rejectButton] });
-  blocks.push({ type: 'section', text: { type: 'mrkdwn', text: `<${platform.link(request.campaign.url)}|공고 보기>`, verbatim: true } },
+  blocks.push({ type: 'section', text: { type: 'mrkdwn', text: `<${platform.link(request.campaign.url)}|${platform.id === 'kakao' ? '상품 보기' : '공고 보기'}>`, verbatim: true } },
     { type: 'divider' });
   if (blocks.length > 50) throw new Error('조합 버튼이 Slack 메시지의 블록 수 한도를 초과했습니다.');
   return {
@@ -85,12 +89,39 @@ export function approvalPayload(request, platform = PLATFORMS.musinsa) {
   };
 }
 
-const silentLogger = { debug() {}, info() {}, warn() {}, error() {}, setLevel() {}, getLevel() { return 'error'; }, setName() {} };
+/** 한국 날짜 키(YYYY-MM-DD)와 표시용 이름(11월 14일 (토))입니다. */
+export function seoulDay(timestamp) {
+  const key = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Seoul', year: 'numeric', month: '2-digit', day: '2-digit' }).format(timestamp);
+  const label = new Intl.DateTimeFormat('ko-KR', { timeZone: 'Asia/Seoul', month: 'long', day: 'numeric', weekday: 'short' }).format(timestamp);
+  return { key, label };
+}
+
+/**
+ * 하루의 첫 알림 앞에 붙이는 날짜 머리글입니다. 보낼 새 공고가 없으면 같은 메시지에 '없음'을 함께 적습니다.
+ * headerPosted: 오늘 이미 머리글을 보냈으면 머리글 없이 '추가 공고 없음'만 보냅니다.
+ */
+export function dayPayload({ channelId, day, platform = PLATFORMS.musinsa, nothingNew = false, scanned, headerPosted = false }) {
+  const site = platform.id === 'musinsa' ? '무신사' : platform.name;
+  const checked = Number.isFinite(scanned) ? ` (모집 중 공고 ${scanned}건 확인)` : '';
+  if (nothingNew && headerPosted) {
+    const text = `${site} 체험단 · 추가로 보낼 새 공고가 없습니다.${checked}`;
+    return { channel: channelId, text, mrkdwn: false, parse: 'none', unfurl_links: false, unfurl_media: false };
+  }
+  const heading = `📅 ${day.label} · ${site} 체험단`;
+  const blocks = [{ type: 'header', text: { type: 'plain_text', text: heading.slice(0, 150) } }];
+  if (nothingNew) blocks.push({ type: 'section', text: { type: 'plain_text', text: `오늘은 새로 보낼 공고가 없습니다.${checked}` } });
+  return { channel: channelId, text: nothingNew ? `${heading} · 새 공고 없음` : heading,
+    mrkdwn: false, parse: 'none', unfurl_links: false, unfurl_media: false, blocks };
+}
+
+const silentLogger ={ debug() {}, info() {}, warn() {}, error() {}, setLevel() {}, getLevel() { return 'error'; }, setName() {} };
 
 export class SlackApprovalController {
   constructor(directory, { env = process.env, now = Date.now, wait = delay, appFactory = options => new bolt.App(options),
-    log = message => console.log(message), platform = PLATFORMS.musinsa } = {}) {
+    log = message => console.log(message), platform = PLATFORMS.musinsa, dailyHeader = false } = {}) {
     this.settings = slackControlSettings(env); this.now = now; this.log = log; this.platform = platform;
+    // dailyHeader: 정기 확인 때 날짜 머리글과 '새 공고 없음' 알림을 보냅니다(봇 실행 시 켬).
+    this.directory = directory; this.dailyHeader = dailyHeader;
     this.waitInterval = wait; this.messageQueue = Promise.resolve();
     this.requests = new ApprovalStore(directory, { now });
     this.app = appFactory({ token: this.settings.botToken, appToken: this.settings.appToken, socketMode: true,
@@ -171,6 +202,42 @@ export class SlackApprovalController {
   }
   async stop() { await this.app.stop(); }
   beginCycle() { this.postedThisCycle = 0; }
+  get dayMarkerPath() { return join(this.directory, 'slack-day.json'); }
+  /** 오늘 이 채널에 날짜 머리글을 이미 보냈는지 확인합니다. 재시작해도 같은 날 두 번 보내지 않습니다. */
+  async headerPostedToday(day) {
+    if (this.headerDay === day.key) return true;
+    try {
+      const marker = JSON.parse(await readFile(this.dayMarkerPath, 'utf8'));
+      if (marker.date === day.key && marker.channelId === this.binding.channelId) { this.headerDay = day.key; return true; }
+    } catch {}
+    return false;
+  }
+  async markHeaderPosted(day, ts) {
+    this.headerDay = day.key;
+    await writeFile(this.dayMarkerPath, JSON.stringify({ date: day.key, channelId: this.binding.channelId, ts }) + '\n', { mode: 0o600 })
+      .catch(() => this.log('날짜 머리글 기록을 저장하지 못했습니다. 재시작하면 머리글을 다시 보낼 수 있습니다.'));
+  }
+  /** 그날 첫 승인 알림 바로 앞에 날짜 머리글을 보냅니다. */
+  async ensureDayHeader() {
+    if (!this.dailyHeader || !this.binding) return false;
+    const day = seoulDay(this.now());
+    if (await this.headerPostedToday(day)) return false;
+    const result = await this.postMessage(dayPayload({ channelId: this.binding.channelId, day, platform: this.platform }));
+    if (!result.ok) throw new Error('슬랙 날짜 머리글 전송 실패');
+    await this.markHeaderPosted(day, result.ts);
+    return true;
+  }
+  /** 정기 확인을 마쳤는데 새로 보낸 승인 알림이 없으면 '새 공고 없음'을 알립니다. */
+  async finishCycle({ scanned } = {}) {
+    if (!this.dailyHeader || !this.binding || this.postedThisCycle > 0) return false;
+    const day = seoulDay(this.now());
+    const headerPosted = await this.headerPostedToday(day);
+    const result = await this.postMessage(dayPayload({ channelId: this.binding.channelId, day, platform: this.platform,
+      nothingNew: true, scanned, headerPosted }));
+    if (!result.ok) throw new Error('슬랙 새 공고 없음 알림 실패');
+    if (!headerPosted) await this.markHeaderPosted(day, result.ts);
+    return true;
+  }
   wake() { this.dirty = true; for (const wake of this.waiters) wake(); }
   async wait(timeoutMs, signal) {
     if (this.dirty) { this.dirty = false; return; }
@@ -217,6 +284,8 @@ export class SlackApprovalController {
         this.log(`슬랙 승인 알림 ${this.postedThisCycle}건 전송 완료. 다음 ${APPROVAL_BATCH_SIZE}건을 이어서 보냅니다.`);
       }
       this.postedThisCycle++;
+      // 머리글 전송이 실패해도 승인 알림은 보냅니다.
+      await this.ensureDayHeader().catch(() => this.log('슬랙 날짜 머리글을 보내지 못했습니다. 승인 알림은 계속 보냅니다.'));
       try {
         const result = await this.postMessage(approvalPayload(request, this.platform));
         if (!result.ok) throw Object.assign(new Error(), { definiteFailure: true });

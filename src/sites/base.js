@@ -21,6 +21,8 @@ export class SiteClient {
     try { return await action(); }
     catch (error) {
       if (error instanceof OrcaError && error.code === 'dialog') throw new BotError('dialog', error.message);
+      // 이 공고 페이지만 열리지 않으면 이 공고만 건너뛰고 다음 공고를 처리합니다.
+      if (error instanceof OrcaError && error.code === 'page-load-timeout') throw new BotError('page-timeout', error.message);
       throw error;
     }
   }

@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "무신사·29CM·4910 체험단 공고 필터링 및 Orca 내장 브라우저 슬랙 승인 신청 CLI",
+  "description": "무신사·29CM·4910·카카오 선물하기 체험단 공고 필터링 및 Orca 내장 브라우저 슬랙 승인 신청 CLI",
   "engines": {
     "node": ">=22"
   },
@@ -26,6 +26,10 @@
     "4910:scan": "node src/cli.js scan --platform 4910",
     "4910:start": "node src/cli.js run --slack-approval --submit --watch --platform 4910",
     "4910:status": "node src/cli.js status --platform 4910",
+    "kakao:login": "node src/cli.js login --platform kakao",
+    "kakao:scan": "node src/cli.js scan --platform kakao",
+    "kakao:start": "node src/cli.js run --slack-approval --submit --watch --platform kakao",
+    "kakao:status": "node src/cli.js status --platform kakao",
     "test": "node --test --test-concurrency=1",
     "test:orca": "ORCA_BROWSER_TEST=1 node --test --test-concurrency=1"
   },

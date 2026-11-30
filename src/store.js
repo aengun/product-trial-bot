@@ -3,8 +3,8 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { normalize } from './filters.js';
 
-/** 무신사·4910은 숫자, 29CM는 PE_로 시작하는 공고 키를 씁니다. 경로 문자는 허용하지 않습니다. */
-const CAMPAIGN_ID = /^(?:\d+|PE_[A-Za-z0-9]{8,64})$/;
+/** 무신사·4910은 숫자, 29CM는 PE_로 시작하는 공고 키, 카카오 선물하기는 24자리 16진수를 씁니다. 경로 문자는 허용하지 않습니다. */
+const CAMPAIGN_ID = /^(?:\d+|PE_[A-Za-z0-9]{8,64}|[0-9a-f]{24})$/;
 
 export const BLOCKING_STATUSES = new Set(['submitted', 'already-applied', 'submitting', 'uncertain']);
 
@@ -75,16 +75,45 @@ export class StateStore {
   }
 }
 
+/** 권한 문제로 확인하지 못한 프로세스는 살아 있다고 봅니다. */
+function processAlive(pid) {
+  try { process.kill(pid, 0); return true; }
+  catch (error) { return error.code !== 'ESRCH'; }
+}
+
+const ignoreMissing = error => { if (error.code !== 'ENOENT') throw error; };
+
+/**
+ * Orca 재시작·폴더 이름 변경처럼 봇이 잠금을 지우지 못하고 끝난 경우, 적힌 프로세스가 없을 때만 잠금을 지웁니다.
+ * 내용을 읽지 못하거나 프로세스가 살아 있으면 그대로 둡니다.
+ */
+async function removeStaleLock(path) {
+  const text = await readFile(path, 'utf8').catch(() => null);
+  if (text === null) return true;
+  let pid;
+  try { pid = JSON.parse(text).pid; } catch { return false; }
+  if (!Number.isSafeInteger(pid) || pid <= 0 || processAlive(pid)) return false;
+  // 확인하는 사이 다른 봇이 잠금을 새로 만들었으면 지우지 않습니다.
+  if (await readFile(path, 'utf8').catch(() => null) !== text) return false;
+  await unlink(path).catch(ignoreMissing);
+  return true;
+}
+
 export async function acquireLock(directory) {
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const path = join(directory, 'run.lock');
   let handle;
-  try { handle = await open(path, 'wx', 0o600); }
-  catch (error) {
-    if (error.code !== 'EEXIST') throw error;
-    throw new Error('다른 봇이 실행 중이거나 이전 실행이 비정상 종료됐습니다. 프로세스 종료를 확인한 뒤 .bot/run.lock을 삭제하세요.');
+  for (let attempt = 0; !handle; attempt++) {
+    try { handle = await open(path, 'wx', 0o600); }
+    catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      if (attempt > 0 || !(await removeStaleLock(path))) {
+        throw new Error(`다른 봇이 실행 중입니다. 켜 둔 봇이 없는데 이 메시지가 나오면 프로세스 종료를 확인한 뒤 ${path}을 삭제하세요.`);
+      }
+    }
   }
   try { await handle.writeFile(JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() })); }
   catch (error) { await handle.close(); await unlink(path); throw error; }
-  return async () => { await handle.close(); await unlink(path); };
+  // 실행 중에 프로젝트 폴더 이름이 바뀌면 처음 경로에는 잠금이 없습니다. 새 경로에 남은 잠금은 다음 실행에서 지웁니다.
+  return async () => { await handle.close(); await unlink(path).catch(ignoreMissing); };
 }

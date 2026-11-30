@@ -68,6 +68,8 @@ export class MusinsaClient {
     try { return await action(); }
     catch (error) {
       if (error instanceof OrcaError && error.code === 'dialog') throw new BotError('dialog', error.message);
+      // 이 공고 페이지만 열리지 않으면 이 공고만 건너뛰고 다음 공고를 처리합니다.
+      if (error instanceof OrcaError && error.code === 'page-load-timeout') throw new BotError('page-timeout', error.message);
       throw error;
     }
   }
@@ -265,8 +267,12 @@ export class MusinsaClient {
     const submit = await this.run(() => this.tab.evaluate(locate, { role: 'button', name: '신청 완료' }));
     if (submit?.count !== 1 || !submit.enabled) throw new BotError('form-not-ready', '신청서의 필수 항목이 충족되지 않았습니다.');
   }
-  /** 체크박스가 꾸며진 라벨에 가려져 있으면 연결된 라벨을 누릅니다. */
+  /**
+   * 하단에 고정된 '신청 완료' 영역이 아래쪽 동의 항목을 가리면 Orca가 클릭을 보내지 않으므로
+   * 체크박스를 화면 가운데로 옮긴 뒤 누릅니다. 그래도 가려져 있으면 연결된 라벨을 누릅니다.
+   */
   async checkConsent(id) {
+    await this.run(() => this.tab.evaluate(id => document.getElementById(id)?.scrollIntoView({ block: 'center' }), id));
     try { await this.click({ selector: `[id="${id}"]` }, '동의 체크박스'); }
     catch (error) {
       if (!(error instanceof OrcaError) || error.code === 'dialog') throw error;

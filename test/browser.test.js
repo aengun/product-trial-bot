@@ -49,10 +49,11 @@ function next() {
  location.href='/preuser/apply/1';
 }
 </script>`);
-// 실제 신청서처럼 동의 항목은 <button role="checkbox" aria-checked> 형태입니다.
-const consentBox = (id, text) => `<div><button type="button" role="checkbox" aria-checked="false" data-state="unchecked" id="${id}" style="width:16px;height:16px"></button><label for="${id}">${text}</label></div>`;
-const applyPage = html(consentBox('all', '전체 동의하기') + Object.entries(CONSENTS).map(([id, text]) => consentBox(id, text)).join('')
-  + `<button id="send" disabled>신청 완료</button><div id="result"></div>
+// 실제 신청서처럼 동의 항목은 라벨 연결이 없는 <button role="checkbox" aria-checked> 형태이고,
+// 화면 하단에 고정된 '신청 완료' 영역이 아래쪽 동의 항목을 가립니다(2026-11-17 무신사 화면).
+const consentBox = (id, text) => `<div><button type="button" role="checkbox" aria-checked="false" data-state="unchecked" id="${id}" style="width:16px;height:16px"></button><span>${text}</span></div>`;
+const applyPage = html('<div style="height:70vh"></div>' + consentBox('all', '전체 동의하기') + Object.entries(CONSENTS).map(([id, text]) => consentBox(id, text)).join('')
+  + `<div style="height:100vh"></div><div style="position:fixed;left:0;right:0;bottom:0;height:40vh;background:#fff"><button id="send" disabled>신청 완료</button><div id="result"></div></div>
 <script>
 const boxes = [...document.querySelectorAll('[role="checkbox"]')];
 const set = (e, on) => { e.setAttribute('aria-checked', String(on)); e.dataset.state = on ? 'checked' : 'unchecked'; };
